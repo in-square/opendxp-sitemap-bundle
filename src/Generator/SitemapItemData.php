@@ -10,14 +10,18 @@ final class SitemapItemData
     private \DateTimeInterface $lastmod;
     private ?float $priority;
     private ?string $changefreq;
+    /** @var list<string> */
+    private array $imageUrls;
 
+    /** @param list<string> $imageUrls */
     public function __construct(
         int $elementId,
         string $elementClass,
         string $url,
         \DateTimeInterface $lastmod,
         ?float $priority = null,
-        ?string $changefreq = null
+        ?string $changefreq = null,
+        array $imageUrls = []
     ) {
         $this->elementId = $elementId;
         $this->elementClass = $elementClass;
@@ -25,6 +29,7 @@ final class SitemapItemData
         $this->lastmod = $lastmod;
         $this->priority = $priority;
         $this->changefreq = $changefreq;
+        $this->imageUrls = $imageUrls;
     }
 
     public function getElementId(): int
@@ -55,5 +60,11 @@ final class SitemapItemData
     public function getChangefreq(): ?string
     {
         return $this->changefreq;
+    }
+
+    /** @return list<string> */
+    public function getImageUrls(): array
+    {
+        return $this->imageUrls;
     }
 }

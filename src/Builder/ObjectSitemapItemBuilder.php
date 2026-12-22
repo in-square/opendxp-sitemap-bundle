@@ -100,6 +100,7 @@ final class ObjectSitemapItemBuilder
             'lastmod' => $item->getLastmod(),
             'priority' => $item->getPriority(),
             'changefreq' => $item->getChangefreq(),
+            'image_urls' => $item->getImageUrls(),
             'last_seen_run_token' => $runToken,
         ]);
     }

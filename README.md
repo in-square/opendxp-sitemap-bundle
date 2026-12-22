@@ -158,6 +158,24 @@ final class PostGenerator implements ObjectGeneratorWithContextInterface
 
 The generator returns a `SitemapItemData` DTO used to persist rows in `sitemap_item`.
 
+Pass the optional named argument `imageUrls` to include images under the object's URL:
+
+```php
+return new SitemapItemData(
+    $object->getId(),
+    $object::class,
+    $url,
+    $lastmod,
+    imageUrls: ['https://example.com/images/cover.jpg', 'https://example.com/images/gallery.jpg']
+);
+```
+
+The generator supplies up to 1,000 unique, absolute, public HTTP(S) image URLs for each site and locale.
+The list replaces the previous list each time the object is collected. An empty list clears the images.
+Run the bundle's Doctrine migrations before collecting or dumping on an existing installation.
+Object sitemap files are split at `output.max_urls_per_file` (up to 50,000 URLs) or the 50 MiB uncompressed
+limit, and the site index links to all parts.
+
 Notes:
 - `SitemapGeneratorContext::getHost()` is normalized to an absolute host (for example `https://example.com`).
 - `ObjectGeneratorInterface` is deprecated and supported only for backward compatibility.

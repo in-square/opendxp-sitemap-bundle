@@ -109,6 +109,89 @@ final class SitemapDumperTest extends TestCase
         self::assertStringContainsString('<urlset', (string) file_get_contents($this->outputDir . '/sitemap.0.en.documents.xml'));
     }
 
+    public function testDumpWritesImagesForTheirOwnObjectUrlAndSplitsObjectFiles(): void
+    {
+        $repository = $this->createRepository();
+        $entry = [
+            'element_type' => SitemapItemCreateMessage::TYPE_OBJECT,
+            'element_class' => self::OBJECT_CLASS,
+            'site_id' => 0,
+            'locale' => 'pl',
+            'lastmod' => new \DateTimeImmutable('2026-05-09 09:56:46'),
+        ];
+        $images = ['https://cdn.example.com/cover.jpg?width=1280&height=720', 'https://cdn.example.com/gallery.jpg'];
+        $repository->insert($entry + ['element_id' => 1, 'url' => 'https://example.com/with-images', 'image_urls' => $images]);
+        $repository->insert($entry + ['element_id' => 2, 'url' => 'https://example.com/without-images']);
+
+        $dumper = $this->createObjectDumper($repository);
+
+        self::assertSame(3, $dumper->dump());
+
+        $firstFile = simplexml_load_file($this->outputDir . '/sitemap.0.pl.post.xml');
+        self::assertInstanceOf(\SimpleXMLElement::class, $firstFile);
+        $firstFile->registerXPathNamespace('site', 'http://www.sitemaps.org/schemas/sitemap/0.9');
+        $firstFile->registerXPathNamespace('image', 'http://www.google.com/schemas/sitemap-image/1.1');
+        self::assertSame(
+            $images,
+            array_map('strval', $firstFile->xpath('/site:urlset/site:url/image:image/image:loc'))
+        );
+
+        $secondFile = simplexml_load_file($this->outputDir . '/sitemap-part-2.0.pl.post.xml');
+        self::assertInstanceOf(\SimpleXMLElement::class, $secondFile);
+        self::assertCount(1, $secondFile->url);
+        self::assertSame('https://example.com/without-images', (string) $secondFile->url->loc);
+        self::assertCount(0, $secondFile->url->children('http://www.google.com/schemas/sitemap-image/1.1'));
+
+        $index = (string) file_get_contents($this->outputDir . '/sitemap.0.xml');
+        self::assertStringContainsString('https://example.com/sitemap/sitemap.0.pl.post.xml', $index);
+        self::assertStringContainsString('https://example.com/sitemap/sitemap-part-2.0.pl.post.xml', $index);
+    }
+
+    public function testFailedObjectRenderKeepsThePublishedFile(): void
+    {
+        $repository = $this->createRepository();
+        $entry = [
+            'element_type' => SitemapItemCreateMessage::TYPE_OBJECT,
+            'element_class' => self::OBJECT_CLASS,
+            'site_id' => 0,
+            'locale' => 'pl',
+            'lastmod' => new \DateTimeImmutable('2026-05-09 09:56:46'),
+        ];
+        $firstId = $repository->insert($entry + ['element_id' => 1, 'url' => 'https://example.com/old']);
+        $dumper = $this->createObjectDumper($repository);
+        $dumper->dump();
+        $path = $this->outputDir . '/sitemap.0.pl.post.xml';
+        $published = file_get_contents($path);
+
+        $repository->update($firstId, ['url' => 'https://example.com/new']);
+        $repository->insert($entry + [
+            'element_id' => 2,
+            'url' => 'https://example.com/corrupt-images',
+            'image_urls' => [['invalid' => 'https://example.com/image.jpg']],
+        ]);
+
+        try {
+            $dumper->dump();
+            self::fail('Expected malformed stored image data to abort the object render.');
+        } catch (\TypeError) {
+            self::assertSame($published, file_get_contents($path));
+            self::assertSame([], glob($this->outputDir . '/.sitemap-*.tmp'));
+        }
+    }
+
+    private function createObjectDumper(SitemapItemRepository $repository): SitemapDumper
+    {
+        return new SitemapDumper(
+            $repository,
+            new ObjectGeneratorRegistry([$this->createObjectGenerator('post', self::OBJECT_CLASS)]),
+            [
+                'sites' => [['id' => 0, 'host' => 'example.com', 'languages' => ['pl']]],
+                'object_generators' => ['post' => self::OBJECT_GENERATOR_CLASS],
+                'output' => ['dir' => $this->outputDir, 'max_urls_per_file' => 1],
+            ]
+        );
+    }
+
     public function testDumpWritesHreflangAlternatesForSameDocumentElementAcrossLocales(): void
     {
         $repository = $this->createRepository();
@@ -330,7 +413,8 @@ final class SitemapDumperTest extends TestCase
                 lastmod DATETIME NOT NULL,
                 priority DOUBLE PRECISION DEFAULT NULL,
                 changefreq VARCHAR(16) DEFAULT NULL,
-                last_seen_run_token VARCHAR(32) DEFAULT NULL
+                last_seen_run_token VARCHAR(32) DEFAULT NULL,
+                image_urls JSON DEFAULT NULL
             )'
         );
 

@@ -3,6 +3,7 @@
 namespace InSquare\OpendxpSitemapBundle\Repository;
 
 use Doctrine\DBAL\Connection;
+use InSquare\OpendxpSitemapBundle\Message\SitemapItemCreateMessage;
 
 final class SitemapItemRepository
 {
@@ -18,6 +19,7 @@ final class SitemapItemRepository
         'priority',
         'changefreq',
         'last_seen_run_token',
+        'image_urls',
     ];
     private const FILTER_COLUMNS = [
         'id',
@@ -45,6 +47,7 @@ final class SitemapItemRepository
         'priority',
         'changefreq',
         'last_seen_run_token',
+        'image_urls',
     ];
 
     private Connection $connection;
@@ -103,7 +106,7 @@ final class SitemapItemRepository
         $this->connection->beginTransaction();
         try {
             foreach ($rows as $row) {
-                $normalized = $this->normalizeRowWithDefaults($row);
+                $normalized = $this->normalizeRowWithDefaults($row + ['image_urls' => null]);
                 $statement->executeStatement(array_values($normalized));
                 $count++;
             }
@@ -263,6 +266,27 @@ final class SitemapItemRepository
         return $queryBuilder->executeQuery()->fetchAllAssociative();
     }
 
+    public function fetchObjectBatchAfterId(int $siteId, string $locale, string $elementClass, int $afterId, int $limit): array
+    {
+        return $this->connection->createQueryBuilder()
+            ->select('id', 'element_id', 'locale', 'url', 'lastmod', 'priority', 'changefreq', 'image_urls')
+            ->from(self::TABLE)
+            ->where('site_id = :siteId')
+            ->andWhere('locale = :locale')
+            ->andWhere('element_type = :elementType')
+            ->andWhere('element_class = :elementClass')
+            ->andWhere('id > :afterId')
+            ->setParameter('siteId', $siteId)
+            ->setParameter('locale', $locale)
+            ->setParameter('elementType', SitemapItemCreateMessage::TYPE_OBJECT)
+            ->setParameter('elementClass', $elementClass)
+            ->setParameter('afterId', $afterId)
+            ->orderBy('id', 'ASC')
+            ->setMaxResults($limit)
+            ->executeQuery()
+            ->fetchAllAssociative();
+    }
+
     /**
      * @return array<int, array<int, array{locale: string, url: string}>>
      */
@@ -333,15 +357,7 @@ final class SitemapItemRepository
                 continue;
             }
 
-            $value = $data[$column];
-            if ($column === 'lastmod' && $value instanceof \DateTimeInterface) {
-                $value = $value->format('Y-m-d H:i:s');
-            }
-            if ($column === 'element_class') {
-                $value = $this->normalizeElementClass($value);
-            }
-
-            $row[$column] = $value;
+            $row[$column] = $this->normalizeColumn($column, $data[$column]);
         }
 
         return $row;
@@ -351,18 +367,27 @@ final class SitemapItemRepository
     {
         $row = [];
         foreach (self::COLUMNS as $column) {
-            $value = $data[$column] ?? null;
-            if ($column === 'lastmod' && $value instanceof \DateTimeInterface) {
-                $value = $value->format('Y-m-d H:i:s');
-            }
-            if ($column === 'element_class') {
-                $value = $this->normalizeElementClass($value);
+            if ($column === 'image_urls' && !array_key_exists($column, $data)) {
+                continue;
             }
 
-            $row[$column] = $value;
+            $row[$column] = $this->normalizeColumn($column, $data[$column] ?? null);
         }
 
         return $row;
+    }
+
+    private function normalizeColumn(string $column, mixed $value): mixed
+    {
+        if ($column === 'lastmod' && $value instanceof \DateTimeInterface) {
+            return $value->format('Y-m-d H:i:s');
+        }
+
+        return match ($column) {
+            'element_class' => (string) $value,
+            'image_urls' => $value === null ? null : json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+            default => $value,
+        };
     }
 
     private function filterCriteria(array $criteria): array
@@ -381,11 +406,11 @@ final class SitemapItemRepository
 
     private function executeMySqlUpsert(array $row): void
     {
-        $columns = self::COLUMNS;
+        $columns = array_keys($row);
         $placeholders = implode(', ', array_fill(0, count($columns), '?'));
         $updateSql = implode(', ', array_map(
             static fn (string $column): string => sprintf('%1$s = VALUES(%1$s)', $column),
-            self::UPSERT_UPDATE_COLUMNS
+            array_intersect(self::UPSERT_UPDATE_COLUMNS, $columns)
         ));
 
         $sql = sprintf(
@@ -401,12 +426,12 @@ final class SitemapItemRepository
 
     private function executeSqliteOrPostgresUpsert(array $row): void
     {
-        $columns = self::COLUMNS;
+        $columns = array_keys($row);
         $placeholders = implode(', ', array_fill(0, count($columns), '?'));
         $conflictColumns = implode(', ', self::UPSERT_KEY_COLUMNS);
         $updateSql = implode(', ', array_map(
             static fn (string $column): string => sprintf('%1$s = excluded.%1$s', $column),
-            self::UPSERT_UPDATE_COLUMNS
+            array_intersect(self::UPSERT_UPDATE_COLUMNS, $columns)
         ));
 
         $sql = sprintf(
@@ -419,14 +444,5 @@ final class SitemapItemRepository
         );
 
         $this->connection->executeStatement($sql, array_values($row));
-    }
-
-    private function normalizeElementClass(mixed $value): string
-    {
-        if ($value === null) {
-            return '';
-        }
-
-        return (string) $value;
     }
 }

@@ -3,13 +3,21 @@
 namespace InSquare\OpendxpSitemapBundle\Dumper;
 
 use InSquare\OpendxpSitemapBundle\Message\SitemapItemCreateMessage;
-use InSquare\OpendxpSitemapBundle\Repository\SitemapItemRepository;
 use InSquare\OpendxpSitemapBundle\Registry\ObjectGeneratorRegistry;
+use InSquare\OpendxpSitemapBundle\Repository\SitemapItemRepository;
 use InSquare\OpendxpSitemapBundle\Util\HostNormalizer;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
 
 final class SitemapDumper
 {
+    private const OBJECT_READ_BATCH_SIZE = 10;
+    private const MAX_FILE_BYTES = 50 * 1024 * 1024;
+    private const OBJECT_FILE_HEADER = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        . '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"'
+        . ' xmlns:xhtml="http://www.w3.org/1999/xhtml"'
+        . " xmlns:image=\"http://www.google.com/schemas/sitemap-image/1.1\">\n";
+    private const URLSET_FOOTER = "</urlset>\n";
+
     private SitemapItemRepository $repository;
     private array $sites;
     private string $outputDir;
@@ -71,12 +79,10 @@ final class SitemapDumper
                 $documentsFilename = $this->buildDocumentsFileName($currentSiteId, $language);
                 $documentsPath = $this->outputDir . '/' . $documentsFilename;
 
-                $documentsLastmod = $this->writeUrlSetForType(
+                $documentsLastmod = $this->writeDocumentFile(
                     $documentsPath,
                     $currentSiteId,
-                    $language,
-                    SitemapItemCreateMessage::TYPE_DOCUMENT,
-                    null
+                    $language
                 );
 
                 if ($documentsLastmod instanceof \DateTimeInterface) {
@@ -95,23 +101,17 @@ final class SitemapDumper
 
                     $objectClass = $generator->getObjectClass();
                     $objectFilename = $this->buildObjectFileName($currentSiteId, $language, $generatorName);
-                    $objectPath = $this->outputDir . '/' . $objectFilename;
-
-                    $objectLastmod = $this->writeUrlSetForType(
-                        $objectPath,
+                    $parts = $this->writeObjectFiles(
+                        $objectFilename,
                         $currentSiteId,
                         $language,
-                        SitemapItemCreateMessage::TYPE_OBJECT,
                         $objectClass
                     );
 
-                    if ($objectLastmod instanceof \DateTimeInterface) {
-                        $siteIndexEntries[] = [
-                            'path' => $this->buildPublicPath($objectFilename),
-                            'lastmod' => $objectLastmod,
-                        ];
-                        $filesCreated++;
+                    foreach ($parts as $entry) {
+                        $siteIndexEntries[] = $entry;
                     }
+                    $filesCreated += count($parts);
                 }
 
             }
@@ -180,31 +180,127 @@ final class SitemapDumper
         return '/' . $relative . '/' . ltrim($filename, '/');
     }
 
-    private function writeUrlSetForType(
-        string $filePath,
-        int $siteId,
-        string $locale,
-        string $elementType,
-        ?string $elementClass
-    ): ?\DateTimeInterface
+    /**
+     * @return list<array{path: string, lastmod: ?\DateTimeInterface}>
+     */
+    private function writeObjectFiles(string $filename, int $siteId, string $locale, string $elementClass): array
+    {
+        $entries = [];
+        $stagedFiles = [];
+        $afterId = 0;
+        $part = 0;
+        $file = null;
+        $urls = 0;
+        $bytes = 0;
+        $maxUrls = min(50000, max(1, $this->maxUrlsPerFile));
+        $framingBytes = strlen(self::OBJECT_FILE_HEADER) + strlen(self::URLSET_FOOTER);
+        $writer = new \XMLWriter();
+        $writer->openMemory();
+
+        try {
+            while (($rows = $this->repository->fetchObjectBatchAfterId(
+                $siteId,
+                $locale,
+                $elementClass,
+                $afterId,
+                self::OBJECT_READ_BATCH_SIZE
+            )) !== []) {
+                $alternatesByElementId = $this->buildAlternatesByElementId(
+                    $siteId,
+                    SitemapItemCreateMessage::TYPE_OBJECT,
+                    $elementClass,
+                    $rows
+                );
+
+                foreach ($rows as $row) {
+                    $afterId = (int) $row['id'];
+                    $lastmod = $this->normalizeLastmod($row['lastmod'] ?? null);
+                    $images = $row['image_urls'] === null
+                        ? []
+                        : json_decode($row['image_urls'], true, flags: JSON_THROW_ON_ERROR);
+                    $this->writeUrl($writer, $row, $alternatesByElementId, $lastmod, $images);
+                    $xml = $writer->outputMemory() . "\n";
+                    $rowBytes = strlen($xml);
+
+                    if ($rowBytes + $framingBytes > self::MAX_FILE_BYTES) {
+                        throw new \RuntimeException(sprintf('Sitemap entry %d exceeds the XML file size limit.', $afterId));
+                    }
+
+                    if ($file !== null && ($urls >= $maxUrls || $bytes + $rowBytes > self::MAX_FILE_BYTES)) {
+                        $this->writeBytes($file, self::URLSET_FOOTER);
+                        fclose($file);
+                        $file = null;
+                    }
+
+                    if ($file === null) {
+                        $partFilename = $part === 0
+                            ? $filename
+                            : sprintf('sitemap-part-%d.%s', $part + 1, substr($filename, strlen('sitemap.')));
+                        $stagedPath = $this->outputDir . '/.sitemap-' . bin2hex(random_bytes(16)) . '.tmp';
+                        $file = fopen($stagedPath, 'xb');
+                        if ($file === false) {
+                            throw new \RuntimeException(sprintf('Unable to open sitemap file: %s', $partFilename));
+                        }
+                        $stagedFiles[$stagedPath] = $this->outputDir . '/' . $partFilename;
+                        $this->writeBytes($file, self::OBJECT_FILE_HEADER);
+                        $entries[$part] = ['path' => $this->buildPublicPath($partFilename), 'lastmod' => null];
+                        $part++;
+                        $urls = 0;
+                        $bytes = $framingBytes;
+                    }
+
+                    $this->writeBytes($file, $xml);
+                    $urls++;
+                    $bytes += $rowBytes;
+                    $maxLastmod = $entries[$part - 1]['lastmod'];
+                    if ($lastmod !== null && ($maxLastmod === null || $lastmod > $maxLastmod)) {
+                        $entries[$part - 1]['lastmod'] = $lastmod;
+                    }
+                }
+            }
+
+            if ($file !== null) {
+                $this->writeBytes($file, self::URLSET_FOOTER);
+                fclose($file);
+                $file = null;
+            }
+
+            foreach ($stagedFiles as $stagedPath => $publishedPath) {
+                if (!rename($stagedPath, $publishedPath)) {
+                    throw new \RuntimeException(sprintf('Unable to publish sitemap file: %s', $publishedPath));
+                }
+                unset($stagedFiles[$stagedPath]);
+            }
+        } finally {
+            if (is_resource($file)) {
+                fclose($file);
+            }
+            foreach ($stagedFiles as $stagedPath => $publishedPath) {
+                unlink($stagedPath);
+            }
+        }
+
+        return $entries;
+    }
+
+    /** @param resource $file */
+    private function writeBytes($file, string $xml): void
+    {
+        if (fwrite($file, $xml) !== strlen($xml)) {
+            throw new \RuntimeException('Unable to write the complete object sitemap file.');
+        }
+    }
+
+    private function writeDocumentFile(string $filePath, int $siteId, string $locale): ?\DateTimeInterface
     {
         $offset = 0;
-        $rows = $elementClass === null
-            ? $this->repository->fetchBatchBySiteLocaleAndType(
-                $siteId,
-                $locale,
-                $elementType,
-                $this->maxUrlsPerFile,
-                $offset
-            )
-            : $this->repository->fetchBatchBySiteLocaleTypeAndClass(
-                $siteId,
-                $locale,
-                $elementType,
-                $elementClass,
-                $this->maxUrlsPerFile,
-                $offset
-            );
+        $rows = $this->repository->fetchBatchBySiteLocaleAndType(
+            $siteId,
+            $locale,
+            SitemapItemCreateMessage::TYPE_DOCUMENT,
+            $this->maxUrlsPerFile,
+            $offset
+        );
         if ($rows === []) {
             return null;
         }
@@ -223,55 +319,27 @@ final class SitemapDumper
         while ($rows !== []) {
             $alternatesByElementId = $this->buildAlternatesByElementId(
                 $siteId,
-                $elementType,
-                $elementClass,
+                SitemapItemCreateMessage::TYPE_DOCUMENT,
+                null,
                 $rows
             );
 
             foreach ($rows as $row) {
-                $writer->startElement('url');
-                $writer->writeElement('loc', (string) $row['url']);
-
-                if ($this->hreflangEnabled) {
-                    $this->writeAlternateLinks($writer, $row, $alternatesByElementId);
-                }
-
                 $lastmod = $this->normalizeLastmod($row['lastmod'] ?? null);
-                if ($lastmod !== null) {
-                    $writer->writeElement('lastmod', $lastmod->format(DATE_ATOM));
-                    if ($maxLastmod === null || $lastmod->getTimestamp() > $maxLastmod->getTimestamp()) {
-                        $maxLastmod = $lastmod;
-                    }
+                $this->writeUrl($writer, $row, $alternatesByElementId, $lastmod);
+                if ($lastmod !== null && ($maxLastmod === null || $lastmod > $maxLastmod)) {
+                    $maxLastmod = $lastmod;
                 }
-
-                if (!empty($row['changefreq'])) {
-                    $writer->writeElement('changefreq', (string) $row['changefreq']);
-                }
-
-                if ($row['priority'] !== null && $row['priority'] !== '') {
-                    $writer->writeElement('priority', (string) $row['priority']);
-                }
-
-                $writer->endElement();
             }
 
             $offset += $this->maxUrlsPerFile;
-            $rows = $elementClass === null
-                ? $this->repository->fetchBatchBySiteLocaleAndType(
-                    $siteId,
-                    $locale,
-                    $elementType,
-                    $this->maxUrlsPerFile,
-                    $offset
-                )
-                : $this->repository->fetchBatchBySiteLocaleTypeAndClass(
-                    $siteId,
-                    $locale,
-                    $elementType,
-                    $elementClass,
-                    $this->maxUrlsPerFile,
-                    $offset
-                );
+            $rows = $this->repository->fetchBatchBySiteLocaleAndType(
+                $siteId,
+                $locale,
+                SitemapItemCreateMessage::TYPE_DOCUMENT,
+                $this->maxUrlsPerFile,
+                $offset
+            );
         }
 
         $writer->endElement();
@@ -279,6 +347,42 @@ final class SitemapDumper
         $writer->flush();
 
         return $maxLastmod;
+    }
+
+    /** @param list<string> $images */
+    private function writeUrl(
+        \XMLWriter $writer,
+        array $row,
+        array $alternatesByElementId,
+        ?\DateTimeInterface $lastmod,
+        array $images = []
+    ): void {
+        $writer->startElement('url');
+        $writer->writeElement('loc', (string) $row['url']);
+
+        if ($this->hreflangEnabled) {
+            $this->writeAlternateLinks($writer, $row, $alternatesByElementId);
+        }
+
+        if ($lastmod !== null) {
+            $writer->writeElement('lastmod', $lastmod->format(DATE_ATOM));
+        }
+
+        if (!empty($row['changefreq'])) {
+            $writer->writeElement('changefreq', (string) $row['changefreq']);
+        }
+
+        if ($row['priority'] !== null && $row['priority'] !== '') {
+            $writer->writeElement('priority', (string) $row['priority']);
+        }
+
+        foreach ($images as $url) {
+            $writer->startElement('image:image');
+            $writer->writeElement('image:loc', $url);
+            $writer->endElement();
+        }
+
+        $writer->endElement();
     }
 
     private function writeSitemapIndex(string $filePath, string $host, array $entries): void

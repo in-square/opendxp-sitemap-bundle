@@ -48,6 +48,31 @@ final class SitemapItemRepositoryTest extends TestCase
         self::assertSame('daily', $row['changefreq']);
     }
 
+    public function testUpsertStoresAndReplacesTheImageList(): void
+    {
+        $repository = $this->createRepository();
+        $entry = [
+            'element_type' => SitemapItemCreateMessage::TYPE_OBJECT,
+            'element_id' => 1,
+            'element_class' => 'TestObject',
+            'site_id' => 0,
+            'locale' => 'pl',
+            'url' => 'https://example.com/object',
+            'lastmod' => new \DateTimeImmutable('2026-05-09 09:56:46'),
+        ];
+        $images = ['https://cdn.example.com/first.jpg', 'https://cdn.example.com/second.jpg'];
+
+        $repository->upsert($entry + ['image_urls' => $images]);
+        $row = $repository->findBy(['element_id' => 1])[0];
+        self::assertSame($images, json_decode($row['image_urls'], true, flags: JSON_THROW_ON_ERROR));
+
+        $repository->upsert($entry + ['image_urls' => []]);
+        $rows = $repository->findBy(['element_id' => 1]);
+        self::assertCount(1, $rows);
+        self::assertSame($row['id'], $rows[0]['id']);
+        self::assertSame([], json_decode($rows[0]['image_urls'], true, flags: JSON_THROW_ON_ERROR));
+    }
+
     public function testDeleteRowsNotSeenInRunTokenRemovesStaleRows(): void
     {
         $repository = $this->createRepository();
@@ -158,7 +183,8 @@ final class SitemapItemRepositoryTest extends TestCase
                 lastmod DATETIME NOT NULL,
                 priority DOUBLE PRECISION DEFAULT NULL,
                 changefreq VARCHAR(16) DEFAULT NULL,
-                last_seen_run_token VARCHAR(32) DEFAULT NULL
+                last_seen_run_token VARCHAR(32) DEFAULT NULL,
+                image_urls JSON DEFAULT NULL
             )'
         );
         $connection->executeStatement(
